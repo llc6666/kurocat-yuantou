@@ -1,0 +1,22 @@
+[
+  {
+    "file": "hiss-01.wav",
+    "cueMs": 185,
+    "durationMs": 1075
+  },
+  {
+    "file": "hiss-02.wav",
+    "cueMs": 168,
+    "durationMs": 1170
+  },
+  {
+    "file": "hiss-03.wav",
+    "cueMs": 205,
+    "durationMs": 960
+  },
+  {
+    "file": "hiss-04.wav",
+    "cueMs": 146,
+    "durationMs": 1080
+  }
+]

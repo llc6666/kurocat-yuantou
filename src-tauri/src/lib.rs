@@ -12,6 +12,8 @@ mod obs;
 mod privacy;
 mod tray;
 mod updater;
+mod yuantou_alpha;
+mod yuantou_audio;
 #[cfg(windows)]
 mod win7_layered;
 #[cfg(windows)]
@@ -393,10 +395,10 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSet
         "black".to_string()
     };
     if patch.mcp_port == 0 {
-        patch.mcp_port = 27420;
+        patch.mcp_port = config::default_mcp_port();
     }
     if patch.obs_port == 0 {
-        patch.obs_port = 27421;
+        patch.obs_port = config::default_obs_port();
     }
     if !patch.obs_enabled {
         patch.obs_hide_pet = false;
@@ -934,16 +936,13 @@ fn get_cached_update_info() -> Option<updater::UpdateInfo> {
 
 #[tauri::command]
 async fn check_for_update() -> Result<updater::UpdateInfo, String> {
-    tauri::async_runtime::spawn_blocking(updater::check_latest_update)
-        .await
-        .map_err(|e| format!("检查更新任务异常: {}", e))?
+    Err("圆头耄耋试装版不自动更新。".to_string())
 }
 
 #[tauri::command]
 async fn install_update(app: AppHandle, info: updater::UpdateInfo) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || updater::perform_update_install(&app, info))
-        .await
-        .map_err(|e| format!("安装更新任务异常: {}", e))?
+    let _ = (app, info);
+    Err("圆头耄耋试装版不安装上游更新包。".to_string())
 }
 
 #[tauri::command]
@@ -1644,7 +1643,7 @@ fn win_wait_for_previous_pid_if_requested() {
     }
 }
 
-fn is_over_interactive_silhouette(rx: f64, ry: f64, is_108: bool) -> (bool, bool) {
+fn is_over_interactive_silhouette(rx: f64, ry: f64, is_108: bool, is_yuantou: bool) -> (bool, bool) {
     // Cat body/head oval centered around (0.48, 0.49) for 65% or (0.51, 0.48) for 108-key
     let (cat_cx, cat_rx) = if is_108 { (0.51, 0.21) } else { (0.48, 0.25) };
     let dx_cat = (rx - cat_cx) / cat_rx;
@@ -1658,6 +1657,26 @@ fn is_over_interactive_silhouette(rx: f64, ry: f64, is_108: bool) -> (bool, bool
         rx >= 0.06 && rx <= 0.92 && ry >= 0.65 && ry <= 0.91
     };
 
+    if is_yuantou {
+        // Pixel coverage comes from the sprite atlas, in the same coordinates as the 2D renderer.
+        let (win_w, win_h, cx, top, base) = if is_108 {
+            (BASE_WIDTH_108, BASE_HEIGHT_108, 278.0, 52.0, 292.0)
+        } else {
+            (BASE_WIDTH, BASE_HEIGHT, 196.0, 68.0, 308.0)
+        };
+        let height = base - top;
+        let width = height * 448.0 / 768.0;
+        let px = (rx * win_w - (cx - 0.335 * width)) / width;
+        let py = (ry * win_h - top) / height;
+        let visible = (0.0..1.0).contains(&px)
+            && (0.0..1.0).contains(&py)
+            && (yuantou_alpha::ALPHA_ROWS[(py * 96.0) as usize] & (1_u64 << (px * 64.0) as usize)) != 0;
+        let (mouse_x, mouse_y) = if is_108 { (211.0, 279.0) } else { (130.0, 292.0) };
+        let mx = (rx * win_w - mouse_x) / 30.0;
+        let my = (ry * win_h - mouse_y) / 33.0;
+        let mouse = mx * mx + my * my <= 1.0;
+        return (visible || over_desk || mouse, visible && py < 0.30);
+    }
     (over_cat || over_desk, over_cat)
 }
 
@@ -1810,13 +1829,14 @@ fn start_hit_test_loop(
             let rx = (cx - win_x) as f64 / w;
             let ry = (cy - win_y) as f64 / h;
             let inside = rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0;
-            let (locked, always_on_top, is_108, cur_scale) = {
+            let (locked, always_on_top, is_108, cur_scale, is_yuantou) = {
                 let s = settings.lock().unwrap();
                 (
                     s.click_through_locked,
                     s.always_on_top,
                     s.keyboard_layout == "108",
                     s.scale.clamp(0.20, 1.50),
+                    s.cat_breed == cats::YUANTOU_ID,
                 )
             };
             let layout_str = if is_108 { "108" } else { "65" };
@@ -1935,7 +1955,7 @@ fn start_hit_test_loop(
             let inside_pet = pet_rx >= 0.0 && pet_rx <= 1.0 && pet_ry >= 0.0 && pet_ry <= 1.0;
 
             let (over_interactive, raw_over_cat) = if inside_pet {
-                is_over_interactive_silhouette(pet_rx, pet_ry, is_108)
+                is_over_interactive_silhouette(pet_rx, pet_ry, is_108, is_yuantou)
             } else {
                 (false, false)
             };
@@ -2319,6 +2339,7 @@ pub fn run() {
     {
         win_wait_for_previous_pid_if_requested();
         win_configure_local_webview2_runtime();
+        config::migrate_windows_data();
     }
     #[cfg(target_os = "linux")]
     {
@@ -2348,7 +2369,13 @@ pub fn run() {
     let banner_for_setup = update_banner_open.clone();
     let paused_for_setup = paused_guard.clone();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // On Windows KuroCat owns native device input. Tao must not register the
+    // same devices, since the last registration in a process wins.
+    #[cfg(windows)]
+    let builder = builder.device_event_filter(tauri::DeviceEventFilter::Always);
+
+    builder
         .manage(AppState {
             settings: settings_arc,
             menu_open,
@@ -2472,10 +2499,9 @@ pub fn run() {
                 paused_for_setup,
             );
             start_storage_watcher(handle.clone());
-            updater::start_background_update_checker(handle.clone());
 
             let http_handle = handle.clone();
-            let mcp_port = if s.mcp_port == 0 { 27420 } else { s.mcp_port };
+            let mcp_port = if s.mcp_port == 0 { config::default_mcp_port() } else { s.mcp_port };
             mcp::start_http_mcp_server(mcp_port, mcp_for_setup, move || {
                 reload_and_emit_all(&http_handle);
             });
@@ -2547,6 +2573,7 @@ pub fn run() {
             get_obs_url,
             get_app_version,
             update_settings,
+            yuantou_audio::set_yuantou_hiss,
             open_context_menu,
             close_context_menu,
             open_tail_picker_from_menu,
@@ -2569,8 +2596,16 @@ pub fn run() {
             open_release_page,
             quit_app,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running KuroCat");
+        .build(tauri::generate_context!())
+        .expect("error while building KuroCat")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                let state = app.state::<AppState>();
+                if let Ok(settings) = state.settings.lock() {
+                    save_settings(&settings);
+                };
+            }
+        });
 }
 
 #[cfg(all(test, windows))]

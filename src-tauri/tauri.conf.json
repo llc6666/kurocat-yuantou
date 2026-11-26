@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "KuroCat",
+  "productName": "KuroCat Yuantou Preview",
   "version": "5.1.1",
-  "identifier": "com.kurocat.pet",
+  "identifier": "com.kurocat.pet.yuantou.preview",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -15,7 +15,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "KuroCat",
+        "title": "KuroCat · 圆头耄耋试装版",
         "width": 420,
         "height": 440,
         "resizable": false,

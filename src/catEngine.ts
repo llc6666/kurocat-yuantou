@@ -10,10 +10,13 @@ import {
 import { catAudio } from './audio';
 import { resolveCustomSkin, type CatSkinConfig, type ResolvedSkin } from './catSkins';
 import { DaFeiYuRenderer, type DaFeiYuLayout } from './dafeiyuRenderer';
+import { YUANTOU_ID, YuantouMotion, isSpriteOnlyCat } from './yuantouMotion';
+import { YuantouRenderer } from './yuantouRenderer';
+import { YuantouRigMotion, type PhotoLayout } from './yuantouRig';
 
 export const LOGICAL_W = 420;
 export const LOGICAL_H = 440;
-export type CatBreed = 'black' | 'ragdoll' | 'dafeiyu';
+export type CatBreed = 'black' | 'ragdoll' | 'dafeiyu' | typeof YUANTOU_ID;
 export type KeyboardOrientation = 'cat' | 'viewer';
 export type TailKeyMode = 'smart' | 'custom' | 'edge' | 'off';
 
@@ -40,6 +43,7 @@ export const TAIL_KEY_PRESETS = {
 } as const;
 
 const EDGE_PROTECTED_WASD_IDS = new Set(['q', 'w', 'e', 'a', 's', 'd', 'z', 'x', 'c', 'space']);
+const PHOTO_MODIFIERS = /^(?:[lr](?:shift|ctrl|alt|win)|fn)$/;
 
 interface Vec2 {
   x: number;
@@ -190,7 +194,7 @@ interface CatFxParticle {
 }
 
 interface IdleFidget {
-  kind: 'tilt' | 'ear' | 'slowBlink' | 'look' | 'tail';
+  kind: 'tilt' | 'ear' | 'slowBlink' | 'look' | 'tail' | 'peek';
   t0: number;
   dur: number;
   side: -1 | 1;
@@ -248,6 +252,10 @@ export class KuroCatEngine {
   private renderScale = 1.0;
   private embedded = false;
   private dafeiyu = new DaFeiYuRenderer();
+  private yuantou = new YuantouRenderer();
+  private yuantouMotion = new YuantouMotion();
+  private yuantouRig = new YuantouRigMotion();
+  private photoInteractionAllowed = true;
   private catTail = {
     heldVks: new Set<number>(),
     targetX: 320,
@@ -271,6 +279,10 @@ export class KuroCatEngine {
     this.privacyMode = active;
     this.dafeiyu.onPrivacyModeChanged(active);
     if (active) {
+      if (this.catBreed === YUANTOU_ID) {
+        this.cancelPhotoHiss();
+        this.yuantouRig.clearInputs();
+      }
       this.heldKeys.clear();
       this.catTail.heldVks.clear();
       this.catTailHeldAt.clear();
@@ -308,6 +320,7 @@ export class KuroCatEngine {
       (Array.isArray(keyIds) ? keyIds : []).map((id) => String(id).trim().toLowerCase()).filter(Boolean),
     );
     if (this.tailKeyMode === 'off') {
+      this.yuantouRig.clearTailInputs();
       this.catTail.active = false;
       this.catTail.heldVks.clear();
       this.catTailHeldAt.clear();
@@ -357,6 +370,10 @@ export class KuroCatEngine {
     const targetPt = this.getTailTargetPoint(spec);
     if (this.catBreed === 'dafeiyu') {
       this.dafeiyu.triggerTailPreview(targetPt, this.buildDaFeiYuLayout());
+      return;
+    }
+    if (this.catBreed === YUANTOU_ID) {
+      this.yuantouRig.previewTail(targetPt, now);
       return;
     }
     if (!this.catTail.active && this.catTail.reach < 0.08) {
@@ -517,8 +534,8 @@ export class KuroCatEngine {
     let leftHeld = 0;
     let rightHeld = 0;
     let rightBusy = false;
-    if (this.catBreed === 'dafeiyu') {
-      const busy = this.dafeiyu.getHandBusyState(now);
+    if (this.catBreed === 'dafeiyu' || this.catBreed === YUANTOU_ID) {
+      const busy = this.catBreed === YUANTOU_ID ? this.yuantouRig.handBusy(now) : this.dafeiyu.getHandBusyState(now);
       leftHeld = busy.leftHeld;
       rightHeld = busy.rightHeld;
       rightBusy = busy.rightBusy;
@@ -534,7 +551,7 @@ export class KuroCatEngine {
     const thirdHandBusy =
       (activelyMousing && rightBusy) ||
       (leftHeld > 0 && rightHeld > 0) ||
-      leftHeld + rightHeld >= 2;
+      (this.catBreed !== YUANTOU_ID && leftHeld + rightHeld >= 2);
     if (thirdHandBusy) return true;
 
     // 2) Satisfying punctuation flourish: tail slaps Enter / Numpad Enter right after typing a burst!
@@ -549,6 +566,7 @@ export class KuroCatEngine {
 
   private syncLayoutPositions(): void {
     const isBigFish = this.catBreed === 'dafeiyu';
+    const isPhoto = this.catBreed === YUANTOU_ID;
     if (this.keyboardLayout === '108') {
       this.logicalW = 540;
       this.logicalH = 456;
@@ -556,12 +574,12 @@ export class KuroCatEngine {
       this.catTopY = 66;
       this.catBaseY = 292;
       this.kbCenterX = 290;
-      this.kbCenterY = 356;
+      this.kbCenterY = isPhoto ? 349 : 356;
       this.kbWidth = 398;
       this.kbHeight = 96;
       this.kbTiltRad = (2.4 * Math.PI) / 180;
-      this.mouseBaseX = isBigFish ? 54 : 46;
-      this.mouseBaseY = isBigFish ? 332 : 342;
+      this.mouseBaseX = isPhoto ? 211 : isBigFish ? 54 : 46;
+      this.mouseBaseY = isPhoto ? 279 : isBigFish ? 332 : 342;
     } else {
       this.logicalW = 420;
       this.logicalH = 440;
@@ -569,12 +587,12 @@ export class KuroCatEngine {
       this.catTopY = 82;
       this.catBaseY = 308;
       this.kbCenterX = isBigFish ? 234 : 214;
-      this.kbCenterY = 353;
+      this.kbCenterY = isPhoto ? 346 : 353;
       this.kbWidth = 266;
       this.kbHeight = 74;
       this.kbTiltRad = (3.4 * Math.PI) / 180;
-      this.mouseBaseX = isBigFish ? 72 : 54;
-      this.mouseBaseY = isBigFish ? 322 : 334;
+      this.mouseBaseX = isPhoto ? 130 : isBigFish ? 72 : 54;
+      this.mouseBaseY = isPhoto ? 292 : isBigFish ? 322 : 334;
     }
   }
 
@@ -582,7 +600,18 @@ export class KuroCatEngine {
     if (breedId !== 'dafeiyu' && this.catBreed === 'dafeiyu') {
       this.dafeiyu.releaseSprites();
     }
-    if (breedId === 'dafeiyu') {
+    if (breedId !== YUANTOU_ID && this.catBreed === YUANTOU_ID) {
+      this.cancelPhotoHiss();
+      this.yuantou.release();
+      this.yuantouRig.reset();
+    }
+    if (breedId === YUANTOU_ID) {
+      this.catBreed = YUANTOU_ID;
+      this.customSkin = skin ? resolveCustomSkin(skin) : null;
+      this.yuantou.load(() => this.wakeRendering());
+      catAudio.prepareHisses();
+      catAudio.setPurrIntensity(0);
+    } else if (breedId === 'dafeiyu') {
       this.catBreed = 'dafeiyu';
       this.customSkin = null;
       catAudio.setPurrIntensity(0);
@@ -622,6 +651,7 @@ export class KuroCatEngine {
 
     if (layoutChanged) {
       this.heldKeys.clear();
+      this.yuantouRig.reset();
       this.catTail.heldVks.clear();
       this.catTailHeldAt.clear();
       this.leftPaw.pos = { x: this.catCenterX - 18, y: this.catBaseY };
@@ -659,6 +689,27 @@ export class KuroCatEngine {
       privacyMode: this.privacyMode,
       privacyTypingAt: this.privacyTypingAt,
       is108: this.keyboardLayout === '108',
+    };
+  }
+
+  private buildPhotoLayout(now: number): PhotoLayout {
+    const desk = this.buildDaFeiYuLayout();
+    return {
+      centerX: this.catCenterX, topY: this.catTopY, baseY: this.catBaseY,
+      kbCenterX: this.kbCenterX, kbCenterY: this.kbCenterY, kbWidth: this.kbWidth, kbHeight: this.kbHeight,
+      mouse: { x: desk.mouseBtnX, y: desk.mouseBtnY + this.deskHopY * 1.35 },
+      mouseActiveAt: desk.mouseActiveAt, mouseClickAt: desk.mouseClickAt,
+      mousePressed: desk.mouseLeft || desk.mouseRight || this.mouseMiddleDown,
+      pointer: { x: this.cursorRelX * this.logicalW, y: this.cursorRelY * this.logicalH },
+      overHead: this.cursorOverCat, asleep: this.asleep, sleep: this.sleepAmount,
+      privacy: this.privacyMode, privacyTypingAt: this.privacyTypingAt,
+      hissing: this.yuantouMotion.isPlaying(now),
+      peek: this.idleAct?.kind === 'peek' ? (() => {
+        const u = Math.max(0, Math.min(1, (now - this.idleAct!.t0) / this.idleAct!.dur));
+        const smooth = (v: number) => v * v * (3 - 2 * v);
+        return smooth(Math.max(0, Math.min(1, u / .22))) * (1 - smooth(Math.max(0, Math.min(1, (u - .68) / .32))));
+      })() : 0,
+      peekSide: this.idleAct?.kind === 'peek' ? this.idleAct.side : 1,
     };
   }
 
@@ -811,6 +862,7 @@ export class KuroCatEngine {
   private bubbles: KeyBubble[] = [];
   private nextBubbleId = 1;
   private fpsCap = 0;
+  private lastPresentedHissFrame: number | null = null;
   private sleepTrimSent = false;
   public onDeepSleep: (() => void) | null = null;
 
@@ -876,6 +928,7 @@ export class KuroCatEngine {
     const cssH = Math.max(1, this.embedded ? (this.canvas.clientHeight || 440) : window.innerHeight);
     this.canvas.width = Math.round(cssW * dpr);
     this.canvas.height = Math.round(cssH * dpr);
+    this.lastPresentedHissFrame = null;
     this.wakeRendering();
   }
 
@@ -897,6 +950,7 @@ export class KuroCatEngine {
 
   public releaseCachedResources(): void {
     this.dafeiyu.releaseSprites();
+    this.yuantou.release();
     if (this.kbCacheCanvas) {
       this.kbCacheCanvas.width = 0;
       this.kbCacheCanvas.height = 0;
@@ -926,8 +980,16 @@ export class KuroCatEngine {
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
     this.lastTime = now;
     this.update(dt, now);
-    this.render();
-    this.onAfterRender?.();
+    const paintTime = performance.now();
+    const photoCel = this.catBreed === YUANTOU_ID ? this.yuantouMotion.frame(paintTime, false) : 'idle';
+    const hissFrame = typeof photoCel === 'number' ? photoCel : null;
+    // On high refresh displays a pose is presented once per 60 FPS cel. Tiny
+    // rig changes between presentations should not move the photo separately.
+    if (hissFrame === null || hissFrame !== this.lastPresentedHissFrame) {
+      this.render(paintTime);
+      this.onAfterRender?.();
+    }
+    this.lastPresentedHissFrame = hissFrame;
 
     if (this.rafId !== frameId) return;
     const active = now - this.lastActivityAt < IDLE_RENDER_AFTER_MS;
@@ -947,7 +1009,9 @@ export class KuroCatEngine {
     // - 120-240Hz normal mode: 60 FPS cap
     // - Idle awake: ~18 FPS (55ms); Deep sleep: ~12 FPS (85ms)
     const eco30 = this.gameActive || this.fpsCap === 30;
-    if (active && (this.vsyncSamples < 8 || (!eco30 && this.vsyncMs >= 13.5))) {
+    // The hiss is sampled at 60 fps. Avoid the idle/Eco timer dropping every second cel.
+    const photoHiss = hissFrame !== null;
+    if (photoHiss || (active && (this.vsyncSamples < 8 || (!eco30 && this.vsyncMs >= 13.5)))) {
       this.isIdlePacing = false;
       this.directRafPrevMs = now;
       this.rafId = requestAnimationFrame(this.renderFrame);
@@ -975,9 +1039,9 @@ export class KuroCatEngine {
     }, sleepMs);
   };
 
-  private wakeRendering(now = performance.now()): void {
+  private wakeRendering(now = performance.now(), immediate = false): void {
     this.lastActivityAt = now;
-    if (this.idleFrameTimer === null || !this.isIdlePacing) return;
+    if (this.idleFrameTimer === null || (!this.isIdlePacing && !immediate)) return;
     window.clearTimeout(this.idleFrameTimer);
     this.idleFrameTimer = null;
     this.isIdlePacing = false;
@@ -990,7 +1054,7 @@ export class KuroCatEngine {
     this.lastPokeAt = now;
   }
 
-  private wakeCat(now = performance.now(), mode: 'gentle' | 'abrupt' = 'gentle'): void {
+  private wakeCat(now = performance.now(), mode: 'gentle' | 'abrupt' = 'gentle', source: 'input' | 'preview' = 'preview'): void {
     this.wakeRendering(now);
     const wasAsleep = this.asleep;
     const recentlyWoken = wasAsleep || this.sleepAmount >= 0.45 || now - this.wakeAt < 1200;
@@ -1001,6 +1065,14 @@ export class KuroCatEngine {
     this.lastInputAt = now;
     this.idleAct = null;
     this.nextIdleActAt = now + 4200 + Math.random() * 4200;
+
+    if (this.catBreed === YUANTOU_ID) {
+      if (wasAsleep && source === 'input' && !this.privacyMode && this.photoInteractionAllowed &&
+          this.yuantouMotion.wakeHiss(now)) {
+        this.wakeRendering(now, true);
+      }
+      return;
+    }
 
     if (
       mode === 'abrupt' &&
@@ -1136,7 +1208,7 @@ export class KuroCatEngine {
     const now = performance.now();
     const spec = resolveKeyByVk(vk, this.keyboardLayout);
     if (!spec) return;
-    this.wakeCat(now, repeat ? 'gentle' : 'abrupt');
+    this.wakeCat(now, repeat ? 'gentle' : 'abrupt', 'input');
 
     const anim = this.keyAnims.get(spec.id);
     if (anim) {
@@ -1145,7 +1217,11 @@ export class KuroCatEngine {
       anim.lastHitAt = now;
     }
 
-    if (repeat) {
+    if (repeat && this.catBreed === YUANTOU_ID && this.yuantouRig.keyRepeat(vk, now)) {
+      this.lastAnyKeyAt = now;
+      return;
+    }
+    if (repeat && this.catBreed !== YUANTOU_ID) {
       this.lastAnyKeyAt = now;
       const held = this.heldKeys.get(vk);
       if (held) held.at = now;
@@ -1177,7 +1253,10 @@ export class KuroCatEngine {
     const activelyMousing =
       this.mouseLeftDown || this.mouseRightDown || now - this.lastMouseMoveAt < 320;
     const rawKeyPt = this.getKeyWorldCenter(spec);
-    const useTail = this.shouldUseTailForKey(spec, rawKeyPt, activelyMousing, prevAnyKeyAt, now);
+    const photoMousing = this.catBreed === YUANTOU_ID && !this.cursorOverCat &&
+      (activelyMousing || this.mouseMiddleDown || now - this.lastMouseMoveAt < 740);
+    const useTail = this.shouldUseTailForKey(spec, rawKeyPt,
+      this.catBreed === YUANTOU_ID ? photoMousing : activelyMousing, prevAnyKeyAt, now);
 
     if (this.catBreed === 'dafeiyu') {
       const dafeiyuLayout = this.buildDaFeiYuLayout();
@@ -1195,6 +1274,24 @@ export class KuroCatEngine {
         if (label) {
           this.spawnBubble(label, spec.id === 'space', pt.x, now);
         }
+      }
+      return;
+    }
+
+    if (this.catBreed === YUANTOU_ID) {
+      let pt = useTail ? this.getTailTargetPoint(spec) : rawKeyPt;
+      let preferred: 'left' | 'right' | undefined;
+      if (!useTail && spec.id === 'space') {
+        this.lastSpacePaw = photoMousing ? 'right' : this.lastSpacePaw === 'left' ? 'right' : 'left';
+        preferred = this.lastSpacePaw;
+        const screenFrac = preferred === 'left' ? .27 : .73;
+        const col = spec.uStart + spec.uWidth * (this.keyboardOrientation === 'cat' ? 1 - screenFrac : screenFrac);
+        pt = this.projectKeyboardPoint(col, (spec.rowY ?? spec.row) + .50);
+      }
+      this.yuantouRig.keyDown(vk, pt, this.kbCenterX, photoMousing, useTail, now, PHOTO_MODIFIERS.test(spec.id), preferred);
+      if (this.showKeyBubbles && !repeat) {
+        const label = formatBubbleForVk(vk, spec);
+        if (label) this.spawnBubble(label, spec.id === 'space', pt.x, now);
       }
       return;
     }
@@ -1337,6 +1434,7 @@ export class KuroCatEngine {
 
   public onKeyUp(vk: number): void {
     this.dafeiyu.onKeyUp(vk);
+    if (this.catBreed === YUANTOU_ID) this.yuantouRig.keyUp(vk, performance.now());
     this.heldKeys.delete(vk);
     if (this.catTail.heldVks.has(vk)) {
       this.catTail.heldVks.delete(vk);
@@ -1349,7 +1447,7 @@ export class KuroCatEngine {
     const spec = resolveKeyByVk(vk, this.keyboardLayout);
     if (!spec) return;
     this.wakeRendering();
-    let stillHeldSameSpec = false;
+    let stillHeldSameSpec = this.catBreed === YUANTOU_ID && this.yuantouRig.anyHeld(spec.vkCodes);
     for (const h of this.heldKeys.values()) {
       if (h.specId === spec.id) {
         stillHeldSameSpec = true;
@@ -1382,7 +1480,7 @@ export class KuroCatEngine {
       return;
     }
 
-    this.wakeCat(now, 'abrupt');
+    this.wakeCat(now, 'abrupt', 'input');
     // On desktop, onGlobalMouseMove carries true full-screen 0..1 coords; on embedded web, window pointermove feeds onPointerSpeedSample directly
     if (!this.embedded) {
       this.recordPointerSpeed(nx, ny, now);
@@ -1452,7 +1550,8 @@ export class KuroCatEngine {
 
   public onMouseDown(button: string): void {
     const now = performance.now();
-    this.wakeCat(now, 'abrupt');
+    if (this.catBreed === YUANTOU_ID) this.yuantouMotion.resetStroke();
+    this.wakeCat(now, 'abrupt', 'input');
     this.squashSpring.kick(1.2);
     if (button === 'left') {
       this.mouseLeftDown = true;
@@ -1496,7 +1595,7 @@ export class KuroCatEngine {
 
   public onMouseWheel(): void {
     const now = performance.now();
-    this.wakeCat(now, 'abrupt');
+    this.wakeCat(now, 'abrupt', 'input');
     this.mouseScrollFlash = 1;
     this.lastMouseMoveAt = now;
     this.lastMouseClickAt = now;
@@ -1518,6 +1617,20 @@ export class KuroCatEngine {
     this.petStrokeCount = 0;
   }
 
+  private cancelPhotoHiss(): void {
+    this.yuantouMotion.cancel();
+    catAudio.stopHiss();
+  }
+
+  public setPhotoInteractionAllowed(allowed: boolean): void {
+    if (this.photoInteractionAllowed === allowed) return;
+    this.photoInteractionAllowed = allowed;
+    if (!allowed && this.catBreed === YUANTOU_ID) {
+      this.yuantouMotion.resetStroke();
+      this.wakeRendering();
+    }
+  }
+
   public onWindowCursor(relX: number, relY: number, overCat: boolean): void {
     const now = performance.now();
     const cursorDelta = Math.hypot(relX - this.cursorRelX, relY - this.cursorRelY);
@@ -1530,6 +1643,16 @@ export class KuroCatEngine {
     this.cursorRelX = relX;
     this.cursorRelY = relY;
     this.cursorOverCat = overCat;
+
+    if (this.catBreed === YUANTOU_ID) {
+      const allowed = overCat && this.photoInteractionAllowed && !this.privacyMode &&
+        !this.mouseLeftDown && !this.mouseRightDown && !this.mouseMiddleDown;
+      if (this.yuantouMotion.stroke(relX * this.logicalW, relY * this.logicalH, now, allowed)) {
+        this.wakeCat(now, 'gentle');
+        this.wakeRendering(now, true);
+      }
+      return;
+    }
 
     if (overCat && !this.mouseLeftDown && !this.mouseRightDown) {
       const now = performance.now();
@@ -1867,7 +1990,9 @@ export class KuroCatEngine {
       !this.isCross &&
       !curiousNow
     ) {
-      const kinds: IdleFidget['kind'][] = ['tilt', 'tilt', 'ear', 'slowBlink', 'look', 'tail'];
+      const kinds: IdleFidget['kind'][] = this.catBreed === YUANTOU_ID
+        ? ['tilt', 'ear', 'slowBlink', 'look', 'tail', 'peek', 'peek']
+        : ['tilt', 'tilt', 'ear', 'slowBlink', 'look', 'tail'];
       const kind = kinds[Math.floor(Math.random() * kinds.length)];
       const durMap: Record<IdleFidget['kind'], number> = {
         tilt: 1900,
@@ -1875,12 +2000,15 @@ export class KuroCatEngine {
         slowBlink: 1450,
         look: 2100,
         tail: 1100,
+        peek: 1850,
       };
       this.idleAct = {
         kind,
         t0: now,
         dur: durMap[kind],
-        side: Math.random() < 0.5 ? -1 : 1,
+        side: kind === 'peek'
+          ? (this.cursorRelX < this.catCenterX / this.logicalW ? -1 : 1)
+          : Math.random() < 0.5 ? -1 : 1,
       };
       this.nextIdleActAt = now + 3800 + Math.random() * 4800;
       this.wakeRendering(now);
@@ -1969,7 +2097,7 @@ export class KuroCatEngine {
     const wantPrivacy = this.privacyMode ? 1 : 0;
     this.privacyClose += (wantPrivacy - this.privacyClose) * (1 - Math.exp(-14 * dt));
     catAudio.setPurrIntensity(
-      this.catBreed !== 'dafeiyu' && !this.privacyMode && this.squintAmount > 0.25 ? this.squintAmount : 0,
+      !isSpriteOnlyCat(this.catBreed) && !this.privacyMode && this.squintAmount > 0.25 ? this.squintAmount : 0,
     );
 
     // Dynamic ear spring (5.2Hz, damping 0.36): perks up when curious/excited, flattens into airplane ears when cross!
@@ -1984,6 +2112,8 @@ export class KuroCatEngine {
 
     if (this.catBreed === 'dafeiyu') {
       this.dafeiyu.update(dt, now, this.buildDaFeiYuLayout());
+    } else if (this.catBreed === YUANTOU_ID) {
+      this.yuantouRig.update(dt, now, this.buildPhotoLayout(now));
     } else {
       // Update plush cat tail key-patting physics for keys near the tail
       if (this.privacyMode || this.asleep) {
@@ -2282,7 +2412,7 @@ export class KuroCatEngine {
 
   // ---- High-fidelity true-scale rendering ----
 
-  private render(): void {
+  private render(paintTime = performance.now()): void {
     const ctx = this.ctx;
     const cw = this.canvas.width;
     const ch = this.canvas.height;
@@ -2296,6 +2426,22 @@ export class KuroCatEngine {
     const breathFreq = 2.1 - this.sleepAmount * 0.95;
     const breath = Math.sin(this.elapsed * breathFreq) * (1.0 + this.sleepAmount * 0.65);
     const purrShift = this.squintAmount > 0.4 ? Math.sin(this.elapsed * 22) * 0.45 * this.squintAmount : 0;
+
+    if (this.catBreed === YUANTOU_ID) {
+      const now = paintTime;
+      this.drawMiniMouse(ctx);
+      this.drawKeyboard(ctx);
+      const hiss = this.privacyMode ? null : this.yuantouMotion.takeSound(now);
+      if (hiss !== null) catAudio.playHiss(hiss);
+      this.yuantou.draw(ctx, this.yuantouMotion.frame(now, false), this.catCenterX, this.catTopY, this.catBaseY,
+        this.yuantouRig.pose);
+      if (this.showKeyBubbles) {
+        this.drawKeyBubbles(ctx);
+        if (!this.privacyMode) this.drawMouseBadges(ctx);
+      }
+      ctx.restore();
+      return;
+    }
 
     if (this.catBreed === 'dafeiyu') {
       const now = performance.now();

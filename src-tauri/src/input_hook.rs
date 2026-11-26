@@ -43,6 +43,8 @@ pub enum InputEvent {
 enum KeySource {
     Primary = 0, // Windows WH_KEYBOARD_LL or macOS CGEventTap
     Hid = 1,     // macOS IOHIDManager (Karabiner VirtualHIDKeyboard / Secure Input resilient)
+    #[cfg(windows)]
+    WinRaw = 2, // Windows Raw Input (physical keyboard)
 }
 
 enum RawHookMsg {
@@ -70,6 +72,37 @@ static KEY_EVENTS_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static ALT_HELD: AtomicBool = AtomicBool::new(false);
 static HOOKS_PAUSED: AtomicBool = AtomicBool::new(false);
 static PASSWORD_PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static WIN_RAW_DIAGNOSTIC: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static WIN_TEST_PID: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static WIN_TEST_PACKETS: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static WIN_TEST_EMITTED: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static WIN_TEST_PRIVATE: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+fn windows_keyboard_test_focused() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let test_pid = WIN_TEST_PID.load(Ordering::Relaxed);
+    if test_pid == 0 {
+        return false;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    pid == test_pid
+}
+
+#[cfg(windows)]
+fn trace_raw_keyboard_once(stage: u32, message: &str) {
+    if WIN_RAW_DIAGNOSTIC.load(Ordering::Relaxed) & stage != 0
+        && WIN_RAW_DIAGNOSTIC.fetch_and(!stage, Ordering::Relaxed) & stage != 0
+    {
+        eprintln!("KuroCat: {message}");
+    }
+}
 
 pub fn set_password_privacy_active(active: bool) {
     PASSWORD_PRIVACY_ACTIVE.store(active, Ordering::SeqCst);
@@ -493,6 +526,14 @@ pub fn start_global_hooks(app: AppHandle) {
                             ALT_HELD.store(true, Ordering::Relaxed);
                         }
                         if PASSWORD_PRIVACY_ACTIVE.load(Ordering::Relaxed) {
+                            #[cfg(windows)]
+                            if source == KeySource::WinRaw {
+                                trace_raw_keyboard_once(4, "raw keyboard reached password privacy guard");
+                            }
+                            #[cfg(windows)]
+                            if windows_keyboard_test_focused() {
+                                WIN_TEST_PRIVATE.fetch_add(1, Ordering::Relaxed);
+                            }
                             // Zero password keystrokes leave Rust — only emit a content-less privacy pulse!
                             if let Some(repeat) = dedup.on_key_down(vk, source, Instant::now()) {
                                 if !repeat {
@@ -506,6 +547,14 @@ pub fn start_global_hooks(app: AppHandle) {
                                 KEY_EVENTS_RECEIVED.fetch_add(1, Ordering::Relaxed);
                             }
                             emit_input(&app, InputEvent::KeyDown { vk, scan, repeat });
+                            #[cfg(windows)]
+                            if !repeat && windows_keyboard_test_focused() {
+                                WIN_TEST_EMITTED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            #[cfg(windows)]
+                            if source == KeySource::WinRaw {
+                                trace_raw_keyboard_once(8, "one raw keyboard event forwarded to the cat");
+                            }
                         }
                     }
                     RawHookMsg::KeyUp { vk, scan, source } => {
@@ -662,7 +711,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: usize, lparam: i
         CallNextHookEx, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
-    if code >= 0 {
+    if code >= 0 && !HOOKS_PAUSED.load(Ordering::Relaxed) {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
         let msg = wparam as u32;
         // Distinguish Numpad Enter (VK_RETURN with LLKHF_EXTENDED=0x01) from main Enter for 108-key layouts
@@ -754,13 +803,116 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: usize, lparam: isiz
 }
 
 #[cfg(windows)]
+unsafe extern "system" fn raw_keyboard_window_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VSC_TO_VK_EX};
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, RI_KEY_BREAK, RI_KEY_E0, WM_INPUT,
+    };
+
+    if message == WM_INPUT && !HOOKS_PAUSED.load(Ordering::Relaxed) {
+        trace_raw_keyboard_once(1, "raw input message received by the keyboard window");
+        let mut input: RAWINPUT = std::mem::zeroed();
+        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+        let copied = GetRawInputData(
+            lparam as _,
+            RID_INPUT,
+            (&mut input as *mut RAWINPUT).cast(),
+            &mut size,
+            std::mem::size_of::<RAWINPUTHEADER>() as u32,
+        );
+        if copied != u32::MAX && input.header.dwType == RIM_TYPEKEYBOARD {
+            trace_raw_keyboard_once(2, "raw input decoded as keyboard");
+            let key = input.data.keyboard;
+            if u32::from(key.Flags) & RI_KEY_BREAK == 0 && windows_keyboard_test_focused() {
+                WIN_TEST_PACKETS.fetch_add(1, Ordering::Relaxed);
+            }
+            let scan = u32::from(key.MakeCode);
+            let extended = u32::from(key.Flags) & RI_KEY_E0 != 0;
+            let vk = match key.VKey {
+                0x0d if extended => 0x10d, // Numpad Enter
+                0x10 => {
+                    let left_or_right = MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX);
+                    if left_or_right == 0 { 0x10 } else { left_or_right }
+                }
+                0x11 => if extended { 0xa3 } else { 0xa2 },
+                0x12 => if extended { 0xa5 } else { 0xa4 },
+                vk => u32::from(vk),
+            };
+            if vk != 0 && vk != 0xff && scan != 0xff {
+                if let Some(tx) = HOOK_TX.get() {
+                    let message = if u32::from(key.Flags) & RI_KEY_BREAK != 0 {
+                        RawHookMsg::KeyUp { vk, scan, source: KeySource::WinRaw }
+                    } else {
+                        RawHookMsg::KeyDown { vk, scan, source: KeySource::WinRaw }
+                    };
+                    let _ = tx.send(message);
+                }
+            }
+        }
+    }
+    // Let Windows clean up the raw input packet even if it was ignored.
+    DefWindowProcW(hwnd, message, wparam, lparam)
+}
+
+#[cfg(windows)]
+unsafe fn set_raw_keyboard(
+    window: windows_sys::Win32::Foundation::HWND,
+    enable: bool,
+) -> bool {
+    use windows_sys::Win32::UI::Input::{
+        RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
+    };
+    if window.is_null() {
+        return false;
+    }
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x06,
+        dwFlags: if enable { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if enable { window } else { std::ptr::null_mut() },
+    };
+    RegisterRawInputDevices(&device, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0
+}
+
+#[cfg(windows)]
+unsafe fn owns_raw_keyboard(window: windows_sys::Win32::Foundation::HWND) -> Option<bool> {
+    use windows_sys::Win32::UI::Input::{
+        GetRegisteredRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK,
+    };
+    let mut devices: [RAWINPUTDEVICE; 16] = std::mem::zeroed();
+    let mut count = devices.len() as u32;
+    let read = GetRegisteredRawInputDevices(
+        devices.as_mut_ptr(), &mut count, std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+    );
+    if read as usize > devices.len() {
+        return None;
+    }
+    Some(devices[..read as usize].iter().any(|device| {
+        device.usUsagePage == 1 && device.usUsage == 6 && device.hwndTarget == window
+            && device.dwFlags & RIDEV_INPUTSINK != 0
+    }))
+}
+
+#[cfg(windows)]
 fn run_windows_hook_loop() {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, MSG, PM_NOREMOVE,
-        WH_KEYBOARD_LL, WH_MOUSE_LL,
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, PeekMessageW,
+        RegisterClassW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, MSG,
+        PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_TIMER, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
+
+    const CHECK_RAW_TIMER: usize = 0x4b435241;
 
     unsafe {
         // Ensure the thread message queue exists before publishing WIN_HOOK_TID
@@ -769,22 +921,75 @@ fn run_windows_hook_loop() {
         WIN_HOOK_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
 
         let hmod = GetModuleHandleW(std::ptr::null());
-        let mut kb_hook = if HOOKS_PAUSED.load(Ordering::SeqCst) {
+        let class_name: Vec<u16> = "KuroCatRawKeyboard".encode_utf16().chain(Some(0)).collect();
+        let mut class: WNDCLASSW = std::mem::zeroed();
+        class.lpfnWndProc = Some(raw_keyboard_window_proc);
+        class.hInstance = hmod;
+        class.lpszClassName = class_name.as_ptr();
+        let raw_window = if RegisterClassW(&class) != 0 {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class_name.as_ptr(), std::ptr::null(),
+                0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hmod, std::ptr::null(),
+            )
+        } else {
+            std::ptr::null_mut()
+        };
+        let paused = HOOKS_PAUSED.load(Ordering::SeqCst);
+        if let Ok(value) = std::env::var("KUROCAT_KEYBOARD_TEST_PID") {
+            WIN_TEST_PID.store(value.parse().unwrap_or(0), Ordering::Relaxed);
+        }
+        let mut raw_on = !paused && set_raw_keyboard(raw_window, true);
+        if !raw_window.is_null() {
+            SetTimer(raw_window, CHECK_RAW_TIMER, 1000, None);
+        }
+        if std::env::var_os("KUROCAT_KEYBOARD_DIAGNOSTIC").is_some() {
+            WIN_RAW_DIAGNOSTIC.store(15, Ordering::Relaxed);
+            eprintln!("KuroCat: Windows Raw Input active={raw_on}");
+        }
+        // Raw Input registration only confirms that a receiver was installed. Some
+        // driver/IME paths never send it a packet; keep the normal hook alongside
+        // it. Both use the same deduplication and password gate in the dispatcher.
+        let mut kb_hook = if paused {
             std::ptr::null_mut()
         } else {
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0)
         };
-        let mut ms_hook = if HOOKS_PAUSED.load(Ordering::SeqCst) {
+        let mut ms_hook = if paused {
             std::ptr::null_mut()
         } else {
             SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hmod, 0)
         };
 
+        let mut last_test = None;
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if msg.message == WM_KURO_PAUSE_TOGGLE {
+            if msg.hwnd == raw_window && msg.message == WM_TIMER && msg.wParam == CHECK_RAW_TIMER {
+                let owned = owns_raw_keyboard(raw_window);
+                if !HOOKS_PAUSED.load(Ordering::Relaxed) {
+                    if !raw_on || owned == Some(false) {
+                        raw_on = set_raw_keyboard(raw_window, true);
+                    }
+                    if kb_hook.is_null() {
+                        kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
+                    }
+                }
+                if WIN_TEST_PID.load(Ordering::Relaxed) != 0 {
+                    let test = (windows_keyboard_test_focused(), owned,
+                        WIN_TEST_PACKETS.load(Ordering::Relaxed),
+                        WIN_TEST_EMITTED.load(Ordering::Relaxed),
+                        WIN_TEST_PRIVATE.load(Ordering::Relaxed));
+                    if last_test != Some(test) {
+                        eprintln!("KuroCat keyboard: test_focused={} owns_background_raw={:?} packets={} emitted={} privacy={}",
+                            test.0, test.1, test.2, test.3, test.4);
+                        last_test = Some(test);
+                    }
+                }
+            } else if msg.message == WM_KURO_PAUSE_TOGGLE {
                 let pause = msg.wParam != 0;
                 if pause {
+                    if raw_on && set_raw_keyboard(raw_window, false) {
+                        raw_on = false;
+                    }
                     if !kb_hook.is_null() {
                         UnhookWindowsHookEx(kb_hook);
                         kb_hook = std::ptr::null_mut();
@@ -794,17 +999,28 @@ fn run_windows_hook_loop() {
                         ms_hook = std::ptr::null_mut();
                     }
                 } else {
+                    if !raw_on {
+                        raw_on = set_raw_keyboard(raw_window, true);
+                    }
                     if kb_hook.is_null() {
-                        kb_hook =
-                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
+                        kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
                     }
                     if ms_hook.is_null() {
                         ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hmod, 0);
                     }
                 }
+            } else if !msg.hwnd.is_null() {
+                DispatchMessageW(&msg);
             }
         }
 
+        if raw_on {
+            let _ = set_raw_keyboard(raw_window, false);
+        }
+        if !raw_window.is_null() {
+            KillTimer(raw_window, CHECK_RAW_TIMER);
+            DestroyWindow(raw_window);
+        }
         if !kb_hook.is_null() {
             UnhookWindowsHookEx(kb_hook);
         }

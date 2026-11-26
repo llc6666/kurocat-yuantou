@@ -153,8 +153,10 @@ pub fn sanitize_cat_id(raw: &str) -> String {
     }
 }
 
+pub const YUANTOU_ID: &str = "yuantou-maodie";
+
 pub fn builtin_cats() -> Vec<CatSkinConfig> {
-    vec![
+    let mut cats = vec![
         CatSkinConfig {
             id: "black".to_string(),
             name: "小黑猫".to_string(),
@@ -456,7 +458,19 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             accent_side_color: Some("#2563eb".to_string()),
             spots: vec![],
         },
-    ]
+    ];
+    let mut photo = cats
+        .iter()
+        .find(|cat| cat.id == "orange-tabby")
+        .expect("the built-in orange tabby exists")
+        .clone();
+    photo.id = YUANTOU_ID.to_string();
+    photo.name = "圆头耄耋".to_string();
+    photo.emoji = Some("🐈".to_string());
+    photo.accent_color = Some("#ffc285".to_string());
+    photo.accent_side_color = Some("#bb713d".to_string());
+    cats.push(photo);
+    cats
 }
 
 pub fn load_custom_cats() -> Vec<CatSkinConfig> {

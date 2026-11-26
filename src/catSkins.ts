@@ -217,4 +217,15 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
     accentColor: '#5cc8ff',
     accentSideColor: '#2563eb',
   },
+  {
+    id: 'yuantou-maodie',
+    name: '圆头耄耋',
+    emoji: '🐈',
+    builtin: true,
+    pattern: 'tabby',
+    furColor: '#c99762',
+    eyeColorTop: '#46362c',
+    accentColor: '#ffc285',
+    accentSideColor: '#bb713d',
+  },
 ];

@@ -1,32 +1,119 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import hiss01 from './assets/yuantou/hiss-01.wav';
+import hiss02 from './assets/yuantou/hiss-02.wav';
+import hiss03 from './assets/yuantou/hiss-03.wav';
+import hiss04 from './assets/yuantou/hiss-04.wav';
+
+const HISS_FILES = [hiss01, hiss02, hiss03, hiss04];
+const usesWindowsAudio = () => isTauri() && /Windows/i.test(navigator.userAgent);
+
 class CatAudio {
   private ctx: AudioContext | null = null;
   private enabled = true;
   private graphReady = false;
   private masterGain: GainNode | null = null;
   private currentIntensity = 0;
+  private hiss: AudioBufferSourceNode | null = null;
+  private hissBuffers: Array<Promise<AudioBuffer> | undefined> = [];
+  private hissEpoch = 0;
+  private hissQueued = false;
+  private nativeHiss = false;
 
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     if (!enabled) {
       this.setPurrIntensity(0);
+      this.stopHiss();
     }
   }
 
-  private ensurePurrGraph(): boolean {
-    if (!this.enabled) return false;
+  private ensureContext(): AudioContext | null {
+    if (!this.enabled) return null;
     if (!this.ctx) {
       const AC =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AC) return false;
+      if (!AC) return null;
       this.ctx = new AC();
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {});
     }
+    return this.ctx;
+  }
+
+  private loadHiss(index: number, ctx: AudioContext): Promise<AudioBuffer> {
+    return this.hissBuffers[index] ??= fetch(HISS_FILES[index]).then(async (result) => {
+      if (!result.ok) throw new Error(`Hiss sound ${index} could not be loaded`);
+      return ctx.decodeAudioData(await result.arrayBuffer());
+    }).catch((error) => {
+      this.hissBuffers[index] = undefined;
+      throw error;
+    });
+  }
+
+  public prepareHisses(): void {
+    if (usesWindowsAudio()) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    for (const index of HISS_FILES.keys()) void this.loadHiss(index, ctx).catch(() => {});
+  }
+
+  public playHiss(index: number): void {
+    if (!this.enabled || !HISS_FILES[index] || this.hiss || this.hissQueued) return;
+    if (usesWindowsAudio()) {
+      const epoch = this.hissEpoch;
+      this.nativeHiss = true;
+      void invoke<boolean>('set_yuantou_hiss', { clip: index }).catch(() => false).then((playing) => {
+        if (playing || epoch !== this.hissEpoch) return;
+        this.nativeHiss = false;
+        this.playWebHiss(index);
+      });
+      return;
+    }
+    this.playWebHiss(index);
+  }
+
+  private playWebHiss(index: number): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const cueEpoch = this.hissEpoch;
+    this.hissQueued = true;
+    void this.loadHiss(index, ctx).then((buffer) => {
+      if (!this.enabled || this.hissEpoch !== cueEpoch) return;
+      const source = ctx.createBufferSource();
+      const volume = ctx.createGain();
+      source.buffer = buffer;
+      volume.gain.value = .76;
+      source.connect(volume).connect(ctx.destination);
+      source.onended = () => {
+        if (this.hiss === source) this.hiss = null;
+        source.disconnect();
+        volume.disconnect();
+      };
+      source.start();
+      this.hiss = source;
+    }).catch(() => {}).finally(() => {
+      if (this.hissEpoch === cueEpoch) this.hissQueued = false;
+    });
+  }
+
+  public stopHiss(): void {
+    this.hissEpoch += 1;
+    this.hissQueued = false;
+    if (this.nativeHiss) {
+      this.nativeHiss = false;
+      void invoke('set_yuantou_hiss', { clip: null }).catch(() => {});
+    }
+    this.hiss?.stop();
+    this.hiss = null;
+  }
+
+  private ensurePurrGraph(): boolean {
+    const ctx = this.ensureContext();
+    if (!ctx) return false;
     if (this.graphReady) return true;
 
-    const ctx = this.ctx;
     const sampleRate = ctx.sampleRate;
     const bufLen = Math.floor(sampleRate * 3.0);
     const noiseBuf = ctx.createBuffer(1, bufLen, sampleRate);

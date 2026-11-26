@@ -1,5 +1,7 @@
 # 🐈‍⬛ KuroCat — Open-Source Desktop Typing Cat Pet · 桌面打字小黑猫伴侣
 
+> **圆头耄耋动作实验分支**：本仓库基于 KuroCat 5.1.1，包含桌面猫动作、输入监听与配置保存的修改。公开仓库使用原创示意猫图和合成音效；视频里的真实猫咪图片、原声及衍生素材未包含在内。安装与素材说明请看 [圆头耄耋开源版](docs/圆头耄耋开源版.md)。下方内容是上游项目的原始说明，官网及下载链接指向上游版本。
+
 <p align="center">
   <strong>🇨🇳 简体中文</strong> &nbsp;|&nbsp;
   <a href="./README.en.md">🇺🇸 English</a> &nbsp;|&nbsp;

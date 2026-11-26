@@ -161,7 +161,7 @@ fn build_tray_menu(
         None::<&str>,
     )?;
 
-    let obs_port = if initial.obs_port == 0 { 27421 } else { initial.obs_port };
+    let obs_port = if initial.obs_port == 0 { crate::config::default_obs_port() } else { initial.obs_port };
     let obs_toggle = CheckMenuItem::with_id(
         app,
         "obs_toggle",
@@ -199,6 +199,7 @@ fn build_tray_menu(
     let breed_tuxedo = MenuItem::with_id(app, "breed_tuxedo", t(lang, "breeds.tuxedo"), true, None::<&str>)?;
     let breed_siamese = MenuItem::with_id(app, "breed_siamese", t(lang, "breeds.siamese"), true, None::<&str>)?;
     let breed_dafeiyu = MenuItem::with_id(app, "breed_dafeiyu", t(lang, "breeds.dafeiyu"), true, None::<&str>)?;
+    let breed_yuantou = MenuItem::with_id(app, "breed_yuantou", "🐈 圆头耄耋", true, None::<&str>)?;
     let breed_menu = Submenu::with_items(
         app,
         t(lang, "tray.breed_menu"),
@@ -211,6 +212,7 @@ fn build_tray_menu(
             &breed_tuxedo,
             &breed_siamese,
             &breed_dafeiyu,
+            &breed_yuantou,
         ],
     )?;
 
@@ -349,7 +351,7 @@ fn build_tray_menu(
             "tray.check_update",
             &[("ver", crate::updater::CURRENT_VERSION.to_string())],
         ),
-        true,
+        false,
         None::<&str>,
     )?;
     let quit = MenuItem::with_id(app, "quit", t(lang, "tray.quit"), true, None::<&str>)?;
@@ -697,7 +699,7 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                             s.obs_hide_pet = false;
                         }
                         if s.obs_port == 0 {
-                            s.obs_port = 27421;
+                            s.obs_port = crate::config::default_obs_port();
                         }
                         crate::config::save_settings(&s);
                         (s.obs_enabled, s.obs_port, s.clone())
@@ -717,7 +719,7 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                             s.obs_enabled = true;
                         }
                         if s.obs_port == 0 {
-                            s.obs_port = 27421;
+                            s.obs_port = crate::config::default_obs_port();
                         }
                         s.obs_hide_pet = next_hide;
                         crate::config::save_settings(&s);
@@ -734,7 +736,7 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                     let (port, enabled_changed, updated) = {
                         let mut s = state.settings.lock().unwrap();
                         if s.obs_port == 0 {
-                            s.obs_port = 27421;
+                            s.obs_port = crate::config::default_obs_port();
                         }
                         let changed = !s.obs_enabled;
                         if changed {
@@ -771,6 +773,7 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                 "breed_tuxedo" => apply_breed_and_save(app, "tuxedo"),
                 "breed_siamese" => apply_breed_and_save(app, "siamese"),
                 "breed_dafeiyu" => apply_breed_and_save(app, "dafeiyu"),
+                "breed_yuantou" => apply_breed_and_save(app, crate::cats::YUANTOU_ID),
                 "scale_25" => apply_scale_and_save(app, 0.25),
                 "scale_50" => apply_scale_and_save(app, 0.5),
                 "scale_75" => apply_scale_and_save(app, 0.75),

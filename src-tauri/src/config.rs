@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn default_cat_breed() -> String {
-    "black".to_string()
+    crate::cats::YUANTOU_ID.to_string()
 }
 
 fn default_mcp_enabled() -> bool {
@@ -15,16 +15,16 @@ fn default_privacy_password_guard() -> bool {
     true
 }
 
-fn default_mcp_port() -> u16 {
-    27420
+pub(crate) fn default_mcp_port() -> u16 {
+    27430
 }
 
 fn default_obs_enabled() -> bool {
     false
 }
 
-fn default_obs_port() -> u16 {
-    27421
+pub(crate) fn default_obs_port() -> u16 {
+    27431
 }
 
 fn default_obs_hide_pet() -> bool {
@@ -159,7 +159,7 @@ pub fn normalize_tail_key_ids(raw: &[String]) -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     pub x: Option<i32>,
     pub y: Option<i32>,
@@ -244,13 +244,31 @@ impl Default for AppSettings {
     }
 }
 
+#[cfg(windows)]
+fn windows_roaming_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("kuro-cat-pet-yuantou-preview")
+}
+
 pub fn app_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        let base = std::env::var("APPDATA")
+        if let Some(path) = std::env::var_os("KUROCAT_YUANTOU_DATA_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("kuro-cat-pet")
+            .filter(|path| path.is_absolute())
+        {
+            return path;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(data) = exe.parent().map(|parent| parent.join("Data")) {
+                if data.is_dir() {
+                    return data;
+                }
+            }
+        }
+        windows_roaming_data_dir()
     }
     #[cfg(target_os = "macos")]
     {
@@ -259,14 +277,42 @@ pub fn app_data_dir() -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."));
         home.join("Library")
             .join("Application Support")
-            .join("kuro-cat-pet")
+            .join("kuro-cat-pet-yuantou-preview")
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let home = std::env::var("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
-        home.join(".config").join("kuro-cat-pet")
+        home.join(".config").join("kuro-cat-pet-yuantou-preview")
+    }
+}
+
+#[cfg(windows)]
+pub fn migrate_windows_data() {
+    let previous = windows_roaming_data_dir();
+    let current = app_data_dir();
+    if previous == current {
+        return;
+    }
+
+    for file in ["settings.json", "cats.json"] {
+        let target = current.join(file);
+        if target.exists() {
+            continue;
+        }
+        let source = previous.join(file);
+        let data = match fs::read(&source) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                eprintln!("KuroCat: could not read {}: {error}", source.display());
+                continue;
+            }
+        };
+        if let Err(error) = write_data_file(&target, &data) {
+            eprintln!("KuroCat: could not migrate {}: {error}", target.display());
+        }
     }
 }
 
@@ -293,19 +339,24 @@ pub fn load_settings() -> AppSettings {
 }
 
 pub fn save_settings(settings: &AppSettings) {
-    let _ = try_save_settings(settings);
+    if let Err(error) = try_save_settings(settings) {
+        eprintln!("KuroCat: could not save settings: {error}");
+    }
 }
 
 pub fn try_save_settings(settings: &AppSettings) -> std::io::Result<()> {
+    let json = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
+    write_data_file(&config_path(), &json)
+}
+
+fn write_data_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     static NEXT_WRITE: AtomicUsize = AtomicUsize::new(0);
-    let path = config_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
     let write_id = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
     let temporary_path = path.with_extension(format!("json.{}.{write_id}.tmp", std::process::id()));
-    let result = fs::write(&temporary_path, json).and_then(|()| fs::rename(&temporary_path, path));
+    let result = fs::write(&temporary_path, data).and_then(|()| fs::rename(&temporary_path, path));
     if result.is_err() {
         let _ = fs::remove_file(temporary_path);
     }
@@ -329,8 +380,7 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     }
 
     let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let value_name = to_wide("KuroCat");
-    let legacy_value_name = to_wide("KuroCatPet");
+    let value_name = to_wide("KuroCatYuantouPreview");
 
     unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
@@ -344,9 +394,6 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
         if status != 0 {
             return Err(format!("RegOpenKeyExW failed with code {}", status));
         }
-
-        // Clean up legacy autostart key so users upgrading from <=v4.2 never run two copies
-        let _ = RegDeleteValueW(hkey, legacy_value_name.as_ptr());
 
         let result = if enabled {
             let exe = std::env::current_exe()
