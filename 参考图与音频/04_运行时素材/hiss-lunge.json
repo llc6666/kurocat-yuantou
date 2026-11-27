@@ -1,0 +1,14 @@
+{
+  "fps": 60,
+  "count": 100,
+  "split": 410,
+  "width": 448,
+  "height": 768,
+  "columns": 8,
+  "pageSize": 56,
+  "gutter": 1,
+  "tileWidth": 328,
+  "tileHeight": 299,
+  "x": -34,
+  "w": 450
+}
